@@ -95,7 +95,8 @@ export function buildSeries(
 ): { series: SeriesPoint[]; totals: Totals } {
   const points = new Map<string, SeriesPoint>();
   const step = { day: { days: 1 }, week: { weeks: 1 }, month: { months: 1 } }[w.bucket];
-  for (let t = w.from.startOf(w.bucket); t < w.to.startOf(w.bucket); t = t.plus(step)) {
+  // `t < w.to` (not `< w.to.startOf(bucket)`) so the current, still-open bucket is included.
+  for (let t = w.from.startOf(w.bucket); t < w.to; t = t.plus(step)) {
     const date = label(t, w.bucket);
     points.set(date, { date, runs: 0, completed: 0, minutes: 0, emissions_g: 0 });
   }
