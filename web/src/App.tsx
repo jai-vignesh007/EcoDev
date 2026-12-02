@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { Bucket } from "./lib/api";
+import { Bucket, Totals } from "./lib/api";
 import { MODEL_NOTE } from "./lib/carbon";
 import { RANGES, Range, rangeStart, trimLeadingEmpty } from "./lib/range";
 import { useOwnerEmissions, useOwnerGrowth, useOwnerLanguages, useRepoTotals } from "./hooks/useOwnerData";
@@ -27,7 +27,14 @@ export default function App() {
   const emissions = useOwnerEmissions(owner, bucket, from);
   const languages = useOwnerLanguages(owner);
   const growth = useOwnerGrowth(owner);
-  const repoTotals = useRepoTotals(emissions.data?.repositories, from);
+  // Newer APIs return per-repo totals with the owner timeline; older ones need a request per repo.
+  const fetchedTotals = useRepoTotals(emissions.data && !emissions.data.repoTotals ? emissions.data.repositories : undefined, from);
+  const repoTotals = useMemo<Record<string, Totals>>(() => {
+    const embedded = emissions.data?.repoTotals;
+    if (!embedded) return fetchedTotals;
+    const empty: Totals = { runs: 0, completed: 0, minutes: 0, emissions_g: 0 };
+    return Object.fromEntries((emissions.data?.repositories ?? []).map((r) => [r, embedded[r] ?? empty]));
+  }, [emissions.data, fetchedTotals]);
 
   const changeOwner = (next: string) => {
     setSelectedRepo(null);
