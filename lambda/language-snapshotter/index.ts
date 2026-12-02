@@ -1,87 +1,54 @@
-import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { PutCommand } from "@aws-sdk/lib-dynamodb";
+import { ddb, github } from "../shared/clients";
+import { env } from "../shared/config";
+import { fail, ok, parseBody } from "../shared/http";
 
-const ddbClient = new DynamoDBClient();
-const ddbDocClient = DynamoDBDocumentClient.from(ddbClient);
+/**
+ * Invoked by the webhook router for `push` events.
+ * Stores a language snapshot whenever the default branch changes.
+ */
 
-interface GitHubPushEvent {
+interface PushEvent {
   ref: string;
+  after: string;
   repository: {
     full_name: string;
     name: string;
-    owner: { name: string };
+    owner: { login?: string; name?: string };
     default_branch: string;
   };
-  after: string;
 }
 
-export const handler = async (event: any) => {
-  console.log("🔍 [DEBUG] Language Snapshotter received event");
-  
+export const handler = async (event: { body: unknown }) => {
   try {
-    // Parse the incoming webhook payload
-    const payload: GitHubPushEvent = JSON.parse(event.body);
-    const { repository, ref } = payload;
+    const { ref, after, repository: repo } = parseBody<PushEvent>(event.body);
 
-    console.log(`🔍 [DEBUG] Processing push to: ${repository.full_name}, ref: ${ref}`);
-
-    // Only process pushes to the default branch
-    const defaultBranchRef = `refs/heads/${repository.default_branch}`;
-    if (ref !== defaultBranchRef) {
-      console.log(`🔍 [DEBUG] Skipping non-default branch push: ${ref}`);
-      return { statusCode: 200, body: JSON.stringify({ message: 'Skipped non-default branch' }) };
+    if (ref !== `refs/heads/${repo.default_branch}`) {
+      return ok({ message: "Skipped non-default branch" });
     }
 
-    console.log(`🔍 [DEBUG] Fetching language data for ${repository.full_name}`);
-
-    // Fetch language data from GitHub API
-    const { Octokit } = await import("@octokit/rest");
-    const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });
-    const { data: languages } = await octokit.repos.listLanguages({
-      owner: repository.owner.name,
-      repo: repository.name,
+    const { data: languages } = await github().repos.listLanguages({
+      owner: repo.owner.login ?? repo.owner.name ?? "",
+      repo: repo.name,
     });
 
-    console.log(`✅ [DEBUG] Retrieved languages for ${repository.full_name}`);
-
-    // Prepare the database record
-    const totalBytes = Object.values(languages).reduce((sum, bytes) => sum + bytes, 0);
     const timestamp = new Date().toISOString();
-
-    const params = {
-      TableName: process.env.LANGUAGE_TABLE_NAME,
+    await ddb.send(new PutCommand({
+      TableName: env.languageTable(),
       Item: {
-        repoFullName: repository.full_name,
-        timestamp: timestamp,
-        languages: languages,
-        totalBytes: totalBytes,
-        defaultBranch: repository.default_branch,
-        commitSha: payload.after,
+        repoFullName: repo.full_name,
+        timestamp,
+        languages,
+        totalBytes: Object.values(languages).reduce((sum, bytes) => sum + bytes, 0),
+        defaultBranch: repo.default_branch,
+        commitSha: after,
       },
-    };
+    }));
 
-    // Write to DynamoDB
-    console.log(`🔍 [DEBUG] Writing to DynamoDB: ${process.env.LANGUAGE_TABLE_NAME}`);
-    await ddbDocClient.send(new PutCommand(params));
-    console.log(`✅ [DEBUG] Successfully saved language snapshot for ${repository.full_name}`);
-
-    return {
-      statusCode: 200,
-      body: JSON.stringify({ 
-        message: 'Language snapshot saved successfully',
-        repository: repository.full_name,
-        timestamp: timestamp
-      }),
-    };
-
-  } catch (error) {
-    console.error('❌ [DEBUG] ERROR in Language Snapshotter:', error);
-    return {
-      statusCode: 500,
-      body: JSON.stringify({ 
-        error: 'Failed to process language snapshot',
-       // message: error.message
-      }),
-    };
+    console.log(`Saved language snapshot for ${repo.full_name}`);
+    return ok({ message: "Language snapshot saved successfully", repository: repo.full_name, timestamp });
+  } catch (err) {
+    console.error("Language snapshot failed", err);
+    return fail(500, "Failed to process language snapshot");
   }
 };
