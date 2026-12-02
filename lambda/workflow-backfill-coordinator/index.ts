@@ -1,195 +1,94 @@
-import { Octokit } from "@octokit/rest";
-import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { github, sleep } from "../shared/clients";
+import { env } from "../shared/config";
+import { loadAssumptions } from "../shared/emissions";
+import { listRunJobs, listUserRepos } from "../shared/github";
+import { errorMessage, fail, ok, parseBody } from "../shared/http";
+import { scanOwnerItems } from "../shared/dynamo";
+import { recordFromStored, toRunRecord, upsertRun } from "../shared/workflowRuns";
 
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient());
+/**
+ * POST /backfill-workflows — import every GitHub Actions run of every repo owned
+ * by GITHUB_USERNAME, with per-job emissions.
+ *
+ * Idempotent: by default existing emissions are kept and only gaps are filled.
+ * Pass {"recompute": true} (as the request body, or the direct-invoke event) to
+ * recalculate stored emissions after the carbon model changes — including runs
+ * GitHub has since deleted, which are re-estimated from their stored timings.
+ */
 
-interface Repository {
-  name: string;
-  full_name: string;
-  owner: { login: string };
-  private: boolean;
-  archived: boolean;
-}
+const wantsRecompute = (event: any): boolean => {
+  if (event?.recompute === true) return true;
+  try {
+    return event?.body ? parseBody<{ recompute?: boolean }>(event.body)?.recompute === true : false;
+  } catch {
+    return false;
+  }
+};
 
-function msToHours(ms: number) { return ms / 3_600_000; }
-function instanceKw(vcpus: number, wattsPerVcpu: number) {
-  // kW = vCPUs * W_per_vCPU / 1000
-  return (vcpus * wattsPerVcpu) / 1000;
-}
-
-export const handler = async () => {
-  console.log("🚀 [WF-BACKFILL] start (with emissions)");
-
-  const GITHUB_TOKEN = process.env.GITHUB_TOKEN!;
-  const GITHUB_USERNAME = process.env.GITHUB_USERNAME!;
-  const TABLE = process.env.WORKFLOW_TABLE_NAME!;
-
-  const WATTS_PER_VCPU = Number(process.env.WATTS_PER_VCPU || "20");
-  const PUE = Number(process.env.PUE || "1.12");
-  const GRID_G_PER_KWH = Number(process.env.GRID_G_PER_KWH || "250");
-  const VCPU_PUBLIC = Number(process.env.VCPU_PUBLIC || "4");
-  const VCPU_PRIVATE = Number(process.env.VCPU_PRIVATE || "2");
-  const VER = String(process.env.ASSUMPTIONS_VERSION || "v1");
-
-  if (!GITHUB_TOKEN || !GITHUB_USERNAME || !TABLE) {
-    return { statusCode: 500, body: JSON.stringify({ error: "Missing env: GITHUB_TOKEN / GITHUB_USERNAME / WORKFLOW_TABLE_NAME" }) };
+export const handler = async (event: unknown) => {
+  let username: string, table: string;
+  try {
+    username = env.githubUsername();
+    table = env.workflowTable();
+    env.requiredGithubToken(); // backfilling every repo unauthenticated would hit the rate limit
+  } catch (err) {
+    return fail(500, errorMessage(err));
   }
 
-  const octokit = new Octokit({ auth: GITHUB_TOKEN });
+  const recompute = wantsRecompute(event);
+  const assumptions = loadAssumptions();
   const batchId = `WF_BATCH_${Date.now()}`;
+  const startedAt = new Date().toISOString();
+  const stats = { runsSeen: 0, runsInserted: 0, runsUpdated: 0, jobsMeasured: 0, storedRunsReestimated: 0 };
+  const seen = new Set<string>();
 
-  // 1) all repos for the user
-  const repos = await octokit.paginate(octokit.repos.listForUser, {
-    username: GITHUB_USERNAME,
-    per_page: 100,
-    sort: "updated",
-  }) as Repository[];
-
-  console.log(`[WF-BACKFILL] repos: ${repos.length}`);
-
-  let runsSeen = 0, runsInserted = 0, runsUpdated = 0;
+  const repos = await listUserRepos(username);
+  console.log(`Workflow backfill for ${username}: ${repos.length} repos (recompute=${recompute})`);
 
   for (const repo of repos) {
-    const owner = repo.owner.login;
-    const name = repo.name;
-    console.log(`📦 ${repo.full_name}`);
-
     try {
+      const octokit = github();
       const runs = await octokit.paginate(octokit.actions.listWorkflowRunsForRepo, {
-        owner, repo: name, per_page: 100,
+        owner: repo.owner.login,
+        repo: repo.name,
+        per_page: 100,
       });
 
-      console.log(`  ↳ runs: ${runs.length}`);
-
-      // assume GitHub-hosted runner sizes: 2 vCPU (private), 4 vCPU (public)
-      const assumedVcpus = repo.private ? VCPU_PRIVATE : VCPU_PUBLIC;
-      const assumedKw = instanceKw(assumedVcpus, WATTS_PER_VCPU);
-
       for (const run of runs) {
-        runsSeen++;
-
-        const startedAt: string | null = run.run_started_at ?? run.created_at ?? null;
-        const completedAt: string | null = run.updated_at ?? null;
-        const timestamp = new Date((startedAt ?? run.created_at)!).toISOString();
-
-        const base: Record<string, any> = {
-          repoFullName: repo.full_name,
-          runId: String(run.id),
-          timestamp,
-          workflowName: run.name || "unknown",
-          branch: run.head_branch ?? null,
-          startedAt,
-          completedAt,
-          conclusion: run.conclusion ?? null,
-          status: run.status ?? null,
-          event: run.event ?? null,
-          commitSha: run.head_sha ?? null,
-          backfillBatch: batchId,
-          factors: {
-            VCPU_ASSUMED: assumedVcpus,
-            WATTS_PER_VCPU,
-            PUE,
-            GRID_G_PER_KWH,
-          },
-          assumptionsVersion: VER,
-        };
-
-        // --- Emissions (only when we have a positive duration) ---
-        if (run.status === "completed" && startedAt && completedAt) {
-          const t0 = Date.parse(startedAt);
-          const t1 = Date.parse(completedAt);
-          if (!Number.isNaN(t0) && !Number.isNaN(t1) && t1 > t0) {
-            const hours = msToHours(t1 - t0);
-            const energyKWh = assumedKw * hours * PUE;
-            const g = energyKWh * GRID_G_PER_KWH;       // grams (float)
-
-            // never store zero for non-zero duration
-            const mgInt = Math.max(1, Math.round(g * 1000));
-            const gSync = mgInt / 1000;
-
-            base.minutes = +(hours * 60).toFixed(2);
-            base.energyKWh = +energyKWh.toFixed(6);
-            base.emissions_mg = mgInt;                  // integer mg
-            base.emissions_g = +gSync.toFixed(3);       // derived from mg
-            base.carbonComputedAt = new Date().toISOString();
-          }
-        }
-
-        // Idempotent write: try insert; if exists, upsert core fields and fill emissions if missing
+        stats.runsSeen++;
+        seen.add(`${repo.full_name}#${run.id}`);
         try {
-          await ddb.send(new PutCommand({
-            TableName: TABLE,
-            Item: base,
-            ConditionExpression: "attribute_not_exists(repoFullName) AND attribute_not_exists(runId)",
-          }));
-          runsInserted++;
-        } catch (err: any) {
-          if (err.name === "ConditionalCheckFailedException") {
-            const names: Record<string, string> = { "#ts": "timestamp", "#st": "status", "#ev": "event" };
-            const sets: string[] = [
-              "#ts = :ts",
-              "workflowName = :w",
-              "branch = :b",
-              "startedAt = :sa",
-              "completedAt = :ca",
-              "conclusion = :co",
-              "#st = :st",
-              "#ev = :ev",
-              "commitSha = :sha",
-              "factors = if_not_exists(factors, :f)",
-              "assumptionsVersion = if_not_exists(assumptionsVersion, :ver)",
-            ];
-            const values: Record<string, any> = {
-              ":ts": base.timestamp,
-              ":w": base.workflowName,
-              ":b": base.branch,
-              ":sa": base.startedAt,
-              ":ca": base.completedAt,
-              ":co": base.conclusion,
-              ":st": base.status,
-              ":ev": base.event,
-              ":sha": base.commitSha,
-              ":f": base.factors,
-              ":ver": base.assumptionsVersion,
-            };
-
-            if (base.emissions_mg !== undefined) {
-              sets.push(
-                "minutes = if_not_exists(minutes, :m)",
-                "energyKWh = if_not_exists(energyKWh, :k)",
-                "emissions_g = if_not_exists(emissions_g, :g)",
-                "emissions_mg = if_not_exists(emissions_mg, :mg)",
-                "carbonComputedAt = if_not_exists(carbonComputedAt, :now)"
-              );
-              values[":m"] = base.minutes;
-              values[":k"] = base.energyKWh;
-              values[":g"] = base.emissions_g;
-              values[":mg"] = base.emissions_mg;
-              values[":now"] = base.carbonComputedAt;
-            }
-
-            await ddb.send(new UpdateCommand({
-              TableName: TABLE,
-              Key: { repoFullName: base.repoFullName, runId: base.runId },
-              UpdateExpression: "SET " + sets.join(", "),
-              ExpressionAttributeNames: names,
-              ExpressionAttributeValues: values,
-            }));
-            runsUpdated++;
-          } else {
-            console.error(`    ❌ Put failed for run ${run.id} (${repo.full_name}):`, err);
-          }
+          const jobs = run.status === "completed" ? await listRunJobs(repo.owner.login, repo.name, run.id) : [];
+          const record = toRunRecord(repo.full_name, repo.private, run, jobs, assumptions, {
+            timestampFallback: run.created_at ?? startedAt,
+            backfillBatch: batchId,
+          });
+          stats.jobsMeasured += record.jobCount ?? 0;
+          const result = await upsertRun(table, record, recompute ? "overwrite" : "fill-missing");
+          result === "inserted" ? stats.runsInserted++ : stats.runsUpdated++;
+        } catch (err) {
+          console.error(`Failed to store run ${run.id} (${repo.full_name})`, err);
         }
       }
-
-      await new Promise(r => setTimeout(r, 150)); // polite to GitHub API
     } catch (err) {
-      console.error(`  ❌ Error on ${repo.full_name}:`, err);
+      console.error(`Failed to list runs for ${repo.full_name}`, err);
+    }
+    await sleep(150);
+  }
+
+  if (recompute) {
+    for (const item of await scanOwnerItems(table, username)) {
+      if (seen.has(`${item.repoFullName}#${item.runId}`) || item.status !== "completed") continue;
+      try {
+        await upsertRun(table, recordFromStored(item, assumptions), "overwrite");
+        stats.storedRunsReestimated++;
+      } catch (err) {
+        console.error(`Failed to re-estimate stored run ${item.runId} (${item.repoFullName})`, err);
+      }
     }
   }
 
-  const result = { message: "Workflow backfill (with emissions) complete", batchId, runsSeen, runsInserted, runsUpdated };
-  console.log("✅", result);
-  return { statusCode: 200, body: JSON.stringify(result) };
+  const result = { message: "Workflow backfill (with emissions) complete", batchId, recompute, ...stats };
+  console.log(result);
+  return ok(result);
 };

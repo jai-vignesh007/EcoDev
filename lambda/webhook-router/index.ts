@@ -1,109 +1,43 @@
-import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
+import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
+import { ApiEvent, fail, getHeader, ok } from "../shared/http";
 
-const lambdaClient = new LambdaClient();
+/**
+ * POST /webhook — entry point for GitHub webhooks.
+ * Answers `ping`, and hands supported events to a worker Lambda asynchronously
+ * so GitHub gets a fast 200.
+ *
+ * TODO: verify X-Hub-Signature-256 with a shared secret before routing.
+ */
 
-export const handler = async (event: any) => {
-  console.log("🔍 [DEBUG] Webhook router handler started");
-  
-  // Log all received headers for debugging
-  console.log("🔍 [DEBUG] Received headers:", JSON.stringify(event.headers, null, 2));
-  console.log("🔍 [DEBUG] Event body type:", typeof event.body);
-  console.log("🔍 [DEBUG] Event body length:", event.body?.length || 0);
+const lambda = new LambdaClient({});
 
-  // Check for required headers
-  if (!event.headers || !event.headers['X-GitHub-Event']) {
-    console.error("❌ [DEBUG] Missing required headers or x-github-event header");
-    return {
-      statusCode: 400,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ 
-        error: 'Missing required headers',
-        message: 'x-github-event header is required'
-      })
-    };
+const ROUTES: Record<string, string> = {
+  push: process.env.LANGUAGE_SNAPSHOTTER_FUNCTION || "cloudguardian-language-snapshotter",
+  workflow_run: process.env.WORKFLOW_RUN_PROCESSOR_FUNCTION || "cloudguardian-workflow-run-processor",
+};
+
+export const handler = async (event: ApiEvent) => {
+  const eventType = getHeader(event, "X-GitHub-Event");
+  if (!eventType) return fail(400, "Missing required headers", { message: "x-github-event header is required" });
+
+  if (eventType === "ping") return ok({ message: "Pong! Webhook is working" });
+
+  const target = ROUTES[eventType];
+  if (!target) {
+    console.log(`Ignoring unsupported event: ${eventType}`);
+    return ok({ message: "Event ignored - no handler", eventType });
   }
 
-  const signature = event.headers['X-Hub-Signature-256'];
-  const githubEventType = event.headers['X-GitHub-Event'];
-  const body = event.body;
-
-  console.log(`🔍 [DEBUG] Event type: ${githubEventType}`);
-  console.log(`🔍 [DEBUG] Signature present: ${!!signature}`);
-
   try {
-    // Skip verification for now - focus on routing first
-    console.log("🔍 [DEBUG] Skipping signature verification for debugging");
-
-    // Route based on event type
-    let targetLambda: string;
-    
-    switch (githubEventType) {
-      case 'push':
-        targetLambda = 'cloudguardian-language-snapshotter';
-        console.log('✅ [DEBUG] Routing to Language Snapshotter');
-        break;
-      
-      case 'ping':
-        console.log('✅ [DEBUG] Handling GitHub ping event');
-        return {
-          statusCode: 200,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: 'Pong! Webhook is working' })
-        };
-      case 'workflow_run':
-        targetLambda = 'cloudguardian-workflow-run-processor';
-        console.log('✅ [DEBUG] Routing to Workflow Run Processor');
-        break;
-      
-      default:
-        console.log(`🔍 [DEBUG] No handler for event type: ${githubEventType}`);
-        return {
-          statusCode: 200,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ 
-            message: 'Event ignored - no handler',
-            eventType: githubEventType
-          })
-        };
-    }
-
-    // Prepare the payload for the target Lambda
-    const payload = {
-      headers: event.headers,
-      body: event.body
-    };
-
-    console.log(`🔍 [DEBUG] Invoking target Lambda: ${targetLambda}`);
-    
-    // Asynchronously invoke the target Lambda function
-    const invokeCommand = new InvokeCommand({
-      FunctionName: targetLambda,
-      InvocationType: 'Event', // Asynchronous execution
-      Payload: JSON.stringify(payload),
-    });
-
-    await lambdaClient.send(invokeCommand);
-    console.log(`✅ [DEBUG] Successfully routed ${githubEventType} event to ${targetLambda}`);
-
-    return {
-      statusCode: 200,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ 
-        message: 'Event routed successfully',
-        eventType: githubEventType,
-        targetLambda: targetLambda
-      })
-    };
-
-  } catch (error) {
-    console.error('❌ [DEBUG] ERROR in webhook router:', error);
-    return {
-      statusCode: 500,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ 
-        error: 'Internal server error',
-        // message: error.message
-      })
-    };
+    await lambda.send(new InvokeCommand({
+      FunctionName: target,
+      InvocationType: "Event", // fire-and-forget
+      Payload: JSON.stringify({ headers: event.headers, body: event.body }),
+    }));
+    console.log(`Routed ${eventType} -> ${target}`);
+    return ok({ message: "Event routed successfully", eventType, targetLambda: target });
+  } catch (err) {
+    console.error(`Failed to route ${eventType} -> ${target}`, err);
+    return fail(500, "Internal server error");
   }
 };
