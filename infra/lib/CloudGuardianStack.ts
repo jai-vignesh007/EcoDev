@@ -115,6 +115,12 @@ export class CloudGuardianStack extends cdk.Stack {
         allowOrigins: apigateway.Cors.ALL_ORIGINS,
         allowMethods: apigateway.Cors.ALL_METHODS,
       },
+      // The dashboard is public: cap request rates so traffic spikes (or abuse)
+      // can't run up the AWS bill or burn the GitHub token's rate limit.
+      deployOptions: {
+        throttlingRateLimit: 10,  // steady-state requests per second
+        throttlingBurstLimit: 20,
+      },
     });
     const route = (resource: apigateway.IResource, method: string, handler: lambda.IFunction) =>
       resource.addMethod(method, new apigateway.LambdaIntegration(handler));

@@ -1,0 +1,57 @@
+name: Deploy dashboard to GitHub Pages
+
+# Publishes web/ to https://<owner>.github.io/<repo>/ whenever the frontend
+# changes on main, or on demand from the Actions tab.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build dashboard
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      # Public API Gateway URL (CloudGuardianStack.ApiGatewayUrl output).
+      # Override with a repository variable if the API ever moves.
+      VITE_API_URL: ${{ vars.VITE_API_URL || 'https://i544wkaatf.execute-api.us-east-1.amazonaws.com/prod/' }}
+      VITE_DEFAULT_OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx tsc -p .
+      - run: npx vite build
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+  deploy:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

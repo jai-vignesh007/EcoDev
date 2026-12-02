@@ -22,6 +22,8 @@ export interface Timeseries {
 export interface OwnerTimeseries extends Timeseries {
   owner: string;
   repositories: string[];
+  /** Totals per repo for the same window (repos without runs are absent). */
+  repoTotals?: Record<string, Totals>;
 }
 
 export interface RepoLanguages {
